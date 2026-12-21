@@ -1,5 +1,6 @@
 package app.fabula.player
 
+import android.content.Context
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import app.fabula.data.BookDetailDto
@@ -110,6 +111,7 @@ internal fun bookIdOfMediaId(mediaId: String?): Int? {
  * the system expects the service to be playing within seconds.
  */
 internal suspend fun buildPlaybackItems(
+    context: Context,
     book: BookDetailDto,
     repository: FabulaRepository,
     offlineStore: OfflineStore,
@@ -127,11 +129,19 @@ internal suspend fun buildPlaybackItems(
     // a car head unit reads the cover over Bluetooth from the system session and
     // has no route to this server, and a downloaded cover sits in the app's
     // private storage where no other process may look.
-    val artwork = if (artworkWaitMs != null) {
+    val fetched = if (artworkWaitMs != null) {
         withTimeoutOrNull(artworkWaitMs) { coverArtwork(book, repository, offlineStore) }
     } else {
         coverArtwork(book, repository, offlineStore)
     }
+    // A cover that could not be had just now -- no connection, or not within
+    // the wait -- is still on the device if the book was played before.
+    val artwork = fetched ?: withContext(Dispatchers.IO) { publishedArtwork(context, book.id) }
+
+    // And as an address other processes can open. Not the server URL, which
+    // needs the user's login, nor a file in private storage: see
+    // ArtworkProvider for why the car needs this on top of the bytes.
+    val artworkUri = artwork?.let { withContext(Dispatchers.IO) { publishArtwork(context, book.id, it) } }
 
     // Built once and shared: every track carries the same title, author and
     // cover, so re-encoding the artwork per track would be pure waste.
@@ -139,7 +149,7 @@ internal suspend fun buildPlaybackItems(
         .setTitle(book.title)
         .setArtist(book.authors.joinToString(", "))
         .setAlbumTitle(book.series ?: book.title)
-        .setArtworkUri(repository.coverUrl(book)?.let { android.net.Uri.parse(it) })
+        .setArtworkUri(artworkUri)
         .apply {
             if (artwork != null) setArtworkData(artwork, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
         }

@@ -74,6 +74,15 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Book covers for other processes: the Bluetooth stack that sends
+             them to a car's display, the system's media controls. They load
+             artwork from content:// addresses only. Read-only, covers only;
+             see ArtworkProvider. -->
+        <provider
+            android:name=".player.ArtworkProvider"
+            android:authorities="${applicationId}.artwork"
+            android:exported="true" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.logs"

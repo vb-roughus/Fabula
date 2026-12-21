@@ -330,7 +330,7 @@ class PlayerController(
      */
     suspend fun loadBook(book: BookDetailDto, startOverIfAtEnd: Boolean = false) {
         if (controller == null) return
-        val items = buildPlaybackItems(book, repository, offlineStore)
+        val items = buildPlaybackItems(context, book, repository, offlineStore)
         if (items.isEmpty()) return
         val start = resumePositionOf(book, startOverIfAtEnd)
         install(book, items, start)
@@ -687,7 +687,7 @@ class PlayerController(
         val seriesId = current.seriesId ?: return null
         for (id in idsAfter(seriesOrder(seriesId), current.id)) {
             val candidate = bookDetail(id) ?: continue
-            val items = buildPlaybackItems(candidate, repository, offlineStore)
+            val items = buildPlaybackItems(context, candidate, repository, offlineStore)
             if (items.isEmpty()) continue
             return PreparedNext(
                 afterBookId = current.id,
