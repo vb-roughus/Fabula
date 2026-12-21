@@ -275,7 +275,7 @@ private class ResumptionCallback(
         }
 
         val items = buildPlaybackItems(
-            book, app.repository, app.offlineStore,
+            app, book, app.repository, app.offlineStore,
             artworkWaitMs = RESUMPTION_ARTWORK_WAIT_MS
         )
         if (items.isEmpty()) {
