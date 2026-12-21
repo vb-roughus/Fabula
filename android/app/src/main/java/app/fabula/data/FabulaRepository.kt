@@ -9,6 +9,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
@@ -101,8 +108,13 @@ class FabulaRepository(
      * ([OFFLINE_RETRY_DELAYS_MS], lengthening while the server stays away) the
      * next request through goes out as a probe. Success clears everything. The
      * drawer's "Verbinden" button still works and skips the wait; so does a
-     * fresh process, since this is plain in-memory state, and so does the
-     * device gaining a network, which makes the latch's knowledge stale.
+     * fresh process, since this is plain in-memory state.
+     *
+     * Nor does it wait for the user to look: a new network is checked against
+     * the server by itself ([watchForNetworkChanges]), and while the app is on
+     * screen it keeps trying at the end of each cooling-off period
+     * ([reconnectWhileVisible]). Either way a success bumps [reconnects], so
+     * the screens refetch and pending progress is handed over.
      */
     @Volatile
     private var offlineLatched = false
@@ -170,10 +182,10 @@ class FabulaRepository(
      * Explicit connection attempt behind the drawer's "Verbinden" button.
      * Returns true when the server answered.
      */
-    suspend fun probeServer(): Boolean {
+    suspend fun probeServer(): Boolean = probeMutex.withLock {
         _probing.value = true
         probeInFlight = true
-        return try {
+        try {
             val reachable = checkNeedsSetup() != null
             if (reachable) {
                 clearOfflineState()
@@ -192,6 +204,72 @@ class FabulaRepository(
         } finally {
             probeInFlight = false
             _probing.value = false
+        }
+    }
+
+    /**
+     * One probe at a time, whoever asked: the button, a new network, the screen
+     * coming back, a media button. They tend to come together -- unlocking the
+     * phone in the car is a new network and a visible app at once.
+     */
+    private val probeMutex = Mutex()
+
+    /** Runs the automatic checks started by a network change. */
+    private val reconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * Checks whether the server is back, without being asked to -- the quiet
+     * sibling of [probeServer].
+     *
+     * Does nothing while the server is known to answer. Otherwise one request
+     * goes out, past the offline latch, and the ordinary bookkeeping decides
+     * the outcome: an answer of any kind clears the offline state, a failure
+     * counts like any other and lengthens the cooling-off period, so repeated
+     * automatic attempts back off on their own. Unlike the button, a failure
+     * here does not start the waiting over from the shortest step.
+     *
+     * Returns whether the server is known to answer afterwards.
+     */
+    suspend fun reconnectIfOffline(): Boolean = probeMutex.withLock {
+        if (_serverOnline.value == true) return@withLock true
+        if (apiOrNull() == null) return@withLock false
+        _probing.value = true
+        probeInFlight = true
+        try {
+            checkNeedsSetup()
+        } finally {
+            probeInFlight = false
+            _probing.value = false
+        }
+        // Not the parsed reply: any answer at all has already cleared the
+        // offline state in the interceptor, and that is what counts.
+        val online = _serverOnline.value == true
+        if (online) {
+            logStore.i("Http", "Verbindung von selbst wiederhergestellt.")
+            _reconnects.value = _reconnects.value + 1
+        }
+        online
+    }
+
+    /**
+     * Gets back online by itself for as long as the app is on screen; returns
+     * only when cancelled, and the caller ties it to the screen being visible.
+     *
+     * The case it exists for: the app sat in the background, the network
+     * changed or dropped out, and the verdict "offline" was reached over a
+     * connection that is long gone. Coming back on screen checks at once
+     * instead of showing that stale verdict until someone presses "Verbinden".
+     * A verdict reached while the app is on screen is fresh, so its
+     * cooling-off period is waited out first; while the server stays away the
+     * attempts follow the lengthening periods. Nothing runs on a timer in the
+     * background -- a phone in a pocket never dials out because of this.
+     */
+    suspend fun reconnectWhileVisible() {
+        if (_serverOnline.value == false) reconnectIfOffline()
+        while (true) {
+            _serverOnline.first { it == false }
+            delay(nextAutoReconnectDelayMs(latchedUntilMs, System.currentTimeMillis()))
+            reconnectIfOffline()
         }
     }
 
@@ -253,17 +331,20 @@ class FabulaRepository(
     }
 
     /**
-     * Releases the offline latch when the device gains a network.
+     * Releases the offline latch when the device gains a network, and checks
+     * whether the server is back.
      *
      * The latch means "we know the server is unreachable". A new default
      * network makes that knowledge stale -- it was measured over a connection
      * that no longer exists. So we stop refusing requests.
      *
-     * What this deliberately does NOT do is contact the server or bump
-     * [reconnects]. Nothing reconnects on its own and no screen refetches; the
-     * next request the user's own actions produce simply goes out instead of
-     * being turned away in advance. `serverOnline` goes back to unknown rather
-     * than to true, because that is honestly all we know.
+     * Then one request goes out, after a moment for the new link to settle.
+     * This used to be left to the user's next action, which in practice meant
+     * an app that sat in the background through a network change came back
+     * showing "offline" until someone pressed "Verbinden" -- and kept its
+     * progress to itself until then. One request per network change is
+     * nothing; a success bumps [reconnects], which refetches the screens and
+     * hands over what is pending.
      */
     private fun watchForNetworkChanges() {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -271,11 +352,11 @@ class FabulaRepository(
         runCatching {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    if (!offlineLatched) return
+                    if (!offlineLatched && _serverOnline.value != false) return
                     // Drop the waiting time and the failure count with it: the
                     // failures were measured over a connection that is gone, so
                     // the next request should not have to serve out its
-                    // sentence. Still contacts nothing by itself.
+                    // sentence.
                     offlineLatched = false
                     latchedUntilMs = 0L
                     countedFailures = 0
@@ -283,8 +364,12 @@ class FabulaRepository(
                     _serverOnline.value = null
                     logStore.i(
                         "Http",
-                        "Neues Netzwerk verfügbar – Offline-Sperre gelöst (ohne Verbindungsversuch)."
+                        "Neues Netzwerk verfügbar – Offline-Sperre gelöst, prüfe den Server."
                     )
+                    reconnectScope.launch {
+                        delay(NETWORK_SETTLE_MS)
+                        reconnectIfOffline()
+                    }
                 }
             })
         }.onFailure {

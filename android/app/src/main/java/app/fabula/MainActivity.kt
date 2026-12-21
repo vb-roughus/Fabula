@@ -12,7 +12,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import app.fabula.data.OFFLINE_DISPLAY_DELAY_MS
 import app.fabula.ui.FabulaTheme
 import app.fabula.ui.Navigation
@@ -27,6 +29,16 @@ class MainActivity : ComponentActivity() {
 
         // Warm up the repository so streamUrl works as early as possible.
         lifecycleScope.launch { appContainer.repository.apiOrNull() }
+
+        // Back on screen after a spell in the background: a verdict of
+        // "offline" reached back then -- over a network that has since changed
+        // -- is checked at once instead of being shown until someone presses
+        // "Verbinden". Stops with the screen, so nothing runs in the pocket.
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                appContainer.repository.reconnectWhileVisible()
+            }
+        }
 
         setContent {
             val themeMode by appContainer.repository.themeMode.collectAsState(initial = "system")

@@ -53,6 +53,22 @@
             </intent-filter>
         </service>
 
+        <!-- Media3's media button receiver: where the system sends a play press
+             once Fabula's session no longer exists, typically because Android
+             ended the process while playback sat paused in the background.
+             It starts PlaybackService, which resumes the last book through
+             onPlaybackResumption. Media3 documents this receiver as the way to
+             support playback resumption; without it the system had no
+             dependable place to send the press, and a play button in the car
+             or on headphones started another media app instead. -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".player.DownloadService"
             android:exported="false"

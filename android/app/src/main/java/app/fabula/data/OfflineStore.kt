@@ -27,6 +27,9 @@ import java.io.File
 class OfflineStore(context: Context, private val logStore: LogStore) {
 
     private val root: File = File(context.filesDir, "offline").apply { mkdirs() }
+
+    /** Detail of the book last put into the player; see [rememberPlaying]. */
+    private val playingFile: File = File(context.filesDir, PLAYING)
     private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
     /**
@@ -168,6 +171,37 @@ class OfflineStore(context: Context, private val logStore: LogStore) {
     /** The cached book detail -- lets a downloaded book open with no network. */
     fun cachedBook(bookId: Int): BookDetailDto? = readManifest(bookId)?.book
 
+    /**
+     * Keeps the detail of the book just put into the player, downloaded or not.
+     *
+     * A media button can start the app's process from nothing -- the system
+     * ended it while playback was paused -- and then asks what to play. For a
+     * downloaded book the manifest answers. For a streamed one the detail used
+     * to come from the server, so a press right after a network change found
+     * the app unable to say what it had been playing, and the system handed the
+     * button to another app. One small file, overwritten with every book.
+     */
+    fun rememberPlaying(book: BookDetailDto) {
+        runCatching {
+            val tmp = File(playingFile.parentFile, "$PLAYING.tmp")
+            tmp.writeText(json.encodeToString(OfflineManifest(bookId = book.id, book = book)))
+            if (playingFile.exists()) playingFile.delete()
+            tmp.renameTo(playingFile)
+        }.onFailure { logStore.w("Offline", "Buch im Player (book=${book.id}) nicht gemerkt", it) }
+    }
+
+    /** The detail kept by [rememberPlaying], if it belongs to [bookId]. */
+    fun playingBook(bookId: Int): BookDetailDto? {
+        if (!playingFile.isFile) return null
+        return runCatching { json.decodeFromString<OfflineManifest>(playingFile.readText()) }
+            .getOrNull()
+            ?.takeIf { it.bookId == bookId }
+            ?.book
+    }
+
+    /** Whatever detail of [bookId] is on the device, without asking the server. */
+    fun bookOnDevice(bookId: Int): BookDetailDto? = cachedBook(bookId) ?: playingBook(bookId)
+
     fun writeManifest(book: BookDetailDto) {
         val dir = bookDir(book.id).apply { mkdirs() }
         val manifest = OfflineManifest(bookId = book.id, book = book)
@@ -272,6 +306,7 @@ class OfflineStore(context: Context, private val logStore: LogStore) {
     companion object {
         private const val PART_SUFFIX = ".part"
         private const val MANIFEST = "manifest.json"
+        private const val PLAYING = "playing.json"
 
         /** Image extension for a cover response; only cosmetic, Coil sniffs. */
         fun coverExtensionFor(contentType: String?): String {

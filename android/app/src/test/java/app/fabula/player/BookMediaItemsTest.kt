@@ -4,6 +4,7 @@ import app.fabula.data.AudioFileDto
 import app.fabula.data.BookDetailDto
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -84,5 +85,25 @@ class BookMediaItemsTest {
     @Test
     fun `no files means nothing to seek into`() {
         assertEquals(0 to 0L, mapBookPositionToMedia(doubleArrayOf(), 500.0))
+    }
+
+    // --- Reading the book back from a media id ------------------------------
+
+    /** What the player holds after a media button refilled it is all there is to go on. */
+    @Test
+    fun `the book id comes back out of a media id`() {
+        assertEquals(42, bookIdOfMediaId(mediaIdOf(bookId = 42, fileId = 7)))
+        assertEquals(3, bookIdOfMediaId("book-3-file-1234"))
+    }
+
+    /** Anything this app did not build is not taken for a book. */
+    @Test
+    fun `foreign or broken media ids give no book`() {
+        assertNull(bookIdOfMediaId(null))
+        assertNull(bookIdOfMediaId(""))
+        assertNull(bookIdOfMediaId("spotify:track:123"))
+        assertNull(bookIdOfMediaId("book-"))
+        assertNull(bookIdOfMediaId("book-abc-file-1"))
+        assertNull(bookIdOfMediaId("book-12"))
     }
 }
