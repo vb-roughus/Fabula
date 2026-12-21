@@ -199,4 +199,21 @@ class OfflineToleranceTest {
     fun `the display waits longer than the first retry`() {
         assertTrue(OFFLINE_DISPLAY_DELAY_MS > offlineRetryDelayMs(0))
     }
+
+    // --- Trying again by itself while on screen ------------------------------
+
+    /** A cooling-off period still running is waited out. */
+    @Test
+    fun `automatic retry waits out the cooling-off period`() {
+        assertEquals(60_000L, nextAutoReconnectDelayMs(latchedUntilMs = 160_000L, nowMs = 100_000L))
+    }
+
+    /** An expired or never-set wait still leaves the shortest step between attempts. */
+    @Test
+    fun `automatic retry never comes sooner than the shortest step`() {
+        val floor = OFFLINE_RETRY_DELAYS_MS.first()
+        assertEquals(floor, nextAutoReconnectDelayMs(latchedUntilMs = 100_000L, nowMs = 100_000L))
+        assertEquals(floor, nextAutoReconnectDelayMs(latchedUntilMs = 0L, nowMs = 100_000L))
+        assertEquals(floor, nextAutoReconnectDelayMs(latchedUntilMs = 101_000L, nowMs = 100_000L))
+    }
 }

@@ -376,10 +376,10 @@ private fun PlaybackSection(repository: FabulaRepository) {
  *
  * The awkward part is the middle: the server stops answering while the
  * installer swaps its files, and the first failed request sets the offline
- * latch, after which nothing reconnects on its own -- deliberately, but in the
- * way here. So the wait loop reconnects through [FabulaRepository.probeServer],
- * the only call allowed past the latch, and treats a failure as "restarting"
- * rather than as lost connection.
+ * latch, which refuses requests until its cooling-off period is up -- far
+ * longer than the wait here should take. So the wait loop reconnects through
+ * [FabulaRepository.probeServer], which is allowed past the latch, and treats a
+ * failure as "restarting" rather than as lost connection.
  */
 @Composable
 private fun ServerUpdateSection(repository: FabulaRepository) {

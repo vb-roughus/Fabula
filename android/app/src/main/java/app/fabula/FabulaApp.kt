@@ -89,8 +89,9 @@ class FabulaApp : Application() {
         uploadSyncer = UploadSyncer(repository, pendingUploads, logStore, appScope).also { it.start() }
         playerController = PlayerController(this, repository, progressStore, uploadSyncer, offlineStore)
 
-        // One handover attempt per cold start, plus one after each successful
-        // manual reconnect. Never on a timer -- reconnecting is the user's call.
+        // One handover attempt per cold start, plus one after each reconnect --
+        // pressed for, or found by itself after a network change or when the
+        // app comes back on screen.
         appScope.launch {
             playerController.syncPendingProgress()
             uploadSyncer.requestSync()

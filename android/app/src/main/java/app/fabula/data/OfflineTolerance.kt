@@ -118,3 +118,23 @@ internal fun failureCountsAsOffline(method: String, path: String): Boolean {
         else -> true
     }
 }
+
+/**
+ * How long a new network gets to settle before the app checks whether the
+ * server is back. Right after a Wi-Fi <-> mobile switch the new link is often
+ * up before its DNS and routes are, and a check fired into that gap would only
+ * fail and reset the waiting.
+ */
+internal const val NETWORK_SETTLE_MS = 1_500L
+
+/**
+ * When the app, while on screen and offline, tries the server again by itself.
+ *
+ * Follows the cooling-off period the failures have built up -- it lengthens
+ * while the server stays away, so a phone left open in a dead zone does not
+ * dial out every few seconds -- but never sooner than the shortest step, even
+ * when there is no wait left or none was ever set. Without that floor a check
+ * that ends without touching the network (no server configured) would spin.
+ */
+internal fun nextAutoReconnectDelayMs(latchedUntilMs: Long, nowMs: Long): Long =
+    maxOf(latchedUntilMs - nowMs, offlineRetryDelayMs(0))

@@ -165,7 +165,16 @@ class PlayerController(
         if (controller != null || connecting) return
         connecting = true
         val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val future = MediaController.Builder(context, token).buildAsync()
+        val future = MediaController.Builder(context, token)
+            // A controller whose service went away stays non-null, and a
+            // non-null controller makes every later connect() a no-op -- the
+            // app would sit on a dead connection until its process ended.
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(disconnected: MediaController) {
+                    if (controller === disconnected) release()
+                }
+            })
+            .buildAsync()
         future.addListener({
             connecting = false
             val c = runCatching { future.get() }.getOrNull() ?: return@addListener
@@ -174,7 +183,80 @@ class PlayerController(
             startPolling()
             startProgressSync()
             startSeriesPreparation()
+            adoptSessionBook()
         }, MoreExecutors.directExecutor())
+    }
+
+    /** The book id [adoptSessionBook] is currently loading, against doubles. */
+    private var adoptingBookId: Int? = null
+
+    /**
+     * Takes on the book the session is playing when this controller did not
+     * put it there.
+     *
+     * The system can fill the player itself: a media button in the car or on
+     * headphones, pressed after the app's process was ended in the background,
+     * starts the service and resumes the last book without this class being
+     * involved. Until now that playback ran unseen -- the state had no book, so
+     * no position was recorded, no progress reached the server, a series did
+     * not continue, and the app showed nothing playing when opened.
+     *
+     * The book is recognised by the media ids of the queue, and its detail is
+     * taken from the device where possible.
+     */
+    private fun adoptSessionBook() {
+        val c = controller ?: return
+        val bookId = bookIdOfMediaId(c.currentMediaItem?.mediaId) ?: return
+        if (_state.value.book?.id == bookId || adoptingBookId == bookId) return
+        adoptingBookId = bookId
+        scope.launch {
+            try {
+                // Dispatched, so this runs after the code that changed the
+                // queue: when that was install(), the book is known by now and
+                // nothing needs loading.
+                if (_state.value.book?.id == bookId) return@launch
+                val book = withContext(Dispatchers.IO) { offlineStore.bookOnDevice(bookId) }
+                    ?: bookDetail(bookId)
+                    ?: return@launch
+                // The queue may have changed while the detail was loading.
+                if (bookIdOfMediaId(controller?.currentMediaItem?.mediaId) != bookId) return@launch
+                if (_state.value.book?.id == bookId) return@launch
+                adopt(book)
+                (context.applicationContext as FabulaApp).logStore
+                    .i("Player", "Wiedergabe ohne App übernommen: Buch ${book.id}")
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                repository.logFailure("Player.adopt($bookId)", t)
+            } finally {
+                adoptingBookId = null
+            }
+        }
+    }
+
+    /** [install] for a queue that is already in the player. */
+    private fun adopt(book: BookDetailDto) {
+        preparedNext = null
+        prepareRetryAtMs = 0L
+        fileStarts = fileStartsOf(book)
+        val carried = _state.value
+        _state.value = PlayerUiState(
+            book = book,
+            isPlaying = controller?.isPlaying == true,
+            durationInBook = parseTimeSpan(book.duration),
+            finished = progressStore.local(book.id)?.finished == true,
+            seriesMode = carried.seriesMode,
+            sleepTimerRemainingMs = carried.sleepTimerRemainingMs,
+            showerBoostDb = carried.showerBoostDb,
+            showerSpeakerOnly = carried.showerSpeakerOnly
+        )
+        updateStateFromController()
+        rememberPlaying(book)
+    }
+
+    /** See [OfflineStore.rememberPlaying]. */
+    private fun rememberPlaying(book: BookDetailDto) {
+        scope.launch(Dispatchers.IO) { offlineStore.rememberPlaying(book) }
     }
 
     /**
@@ -209,9 +291,13 @@ class PlayerController(
         syncJob?.cancel()
         sleepJob?.cancel()
         prepareJob?.cancel()
-        controller?.release()
+        // Cleared before releasing: release() reports the disconnection back
+        // through the listener in connect(), which must not take it for a
+        // service that went away.
+        val c = controller
         controller = null
         connecting = false
+        c?.release()
     }
 
     fun setShowerBoostDb(db: Float) {
@@ -316,6 +402,7 @@ class PlayerController(
             showerBoostDb = carried.showerBoostDb,
             showerSpeakerOnly = carried.showerSpeakerOnly
         )
+        rememberPlaying(book)
     }
 
     fun play() { controller?.play() }
@@ -460,7 +547,12 @@ class PlayerController(
             // would otherwise race the navigation.
             if (!isPlaying) recordProgress()
         }
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) { updateStateFromController() }
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            // Also how a queue the system put in -- a media button resuming
+            // into an empty player while connected -- becomes known here.
+            adoptSessionBook()
+            updateStateFromController()
+        }
         override fun onPlaybackStateChanged(playbackState: Int) {
             // Natural end of the last MediaItem: mark the book as finished
             // exactly once. The auto-save below picks this up on the next
@@ -780,8 +872,8 @@ class PlayerController(
         }
     }
 
-    /** Hands over anything still pending. Called at app start and after the
-     *  drawer's reconnect succeeds -- never on a timer of its own. */
+    /** Hands over anything still pending. Called at app start and after each
+     *  successful reconnect -- never on a timer of its own. */
     fun syncPendingProgress() {
         if (progressStore.hasPending()) syncRequests.trySend(Unit)
     }

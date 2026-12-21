@@ -8,6 +8,7 @@ import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -26,6 +27,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import app.fabula.data.BookDetailDto
 import okhttp3.OkHttpClient
 
 /**
@@ -158,6 +161,18 @@ class PlaybackService : MediaSessionService() {
             .setCallback(ResumptionCallback(app, serviceScope))
             .build()
 
+        // Whatever starts playback -- the app, the notification, a headphone
+        // or steering-wheel button, the system resuming into a process it just
+        // started -- the app's controller follows it. It is what records the
+        // position, hands progress to the server and continues a series, and
+        // it used to connect only from the Activity: playback started by a
+        // button with the app closed went unrecorded.
+        player.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) app.playerController.connect()
+            }
+        })
+
         runCatching {
             loudnessEnhancer = LoudnessEnhancer(player.audioSessionId)
         }
@@ -175,6 +190,9 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val player = mediaSession?.player
         if (player != null && !player.playWhenReady) {
+            // The app's own controller is bound to this service and would keep
+            // it alive past stopSelf().
+            (application as FabulaApp).playerController.release()
             stopSelf()
         }
         super.onTaskRemoved(rootIntent)
@@ -204,10 +222,16 @@ class PlaybackService : MediaSessionService() {
  * system to pick another app, which is how a button press ends up starting
  * something else entirely.
  *
- * Answered from the local record only where possible -- the last position is in
- * the progress store and a downloaded book's detail is in its manifest -- so a
- * button press works with no connection at all. The server is consulted only for
- * a book that was never downloaded, which could not be played offline anyway.
+ * Answered from the local record -- the last position is in the progress store,
+ * a downloaded book's detail in its manifest, and the detail of a streamed book
+ * in the copy kept of whatever was last put into the player. So the answer does
+ * not depend on the network: a press right after a network change, with the
+ * server not yet reachable, still names the book, and the stream starts as soon
+ * as the connection allows. The server is asked only when the device has no
+ * detail at all, which after the first book played with this version is never.
+ *
+ * Every answer goes into the diagnostic log, because this runs with no screen
+ * to show what happened.
  */
 private class ResumptionCallback(
     private val app: FabulaApp,
@@ -237,15 +261,45 @@ private class ResumptionCallback(
     }
 
     private suspend fun lastPlayed(): MediaSession.MediaItemsWithStartPosition? {
-        val recent = app.progressStore.mostRecent() ?: return null
-        val book = app.offlineStore.cachedBook(recent.bookId)
-            ?: runCatching { app.repository.apiOrNull()?.getBook(recent.bookId) }.getOrNull()
-            ?: return null
+        val log = app.logStore
+        val recent = app.progressStore.mostRecent()
+        if (recent == null) {
+            log.w("Player", "Fortsetzen per Medientaste: noch nichts gehört")
+            return null
+        }
+        val book = withContext(Dispatchers.IO) { app.offlineStore.bookOnDevice(recent.bookId) }
+            ?: fetchBook(recent.bookId)
+        if (book == null) {
+            log.w("Player", "Fortsetzen per Medientaste: Buch ${recent.bookId} weder auf dem Gerät noch vom Server")
+            return null
+        }
 
-        val items = buildPlaybackItems(book, app.repository, app.offlineStore)
-        if (items.isEmpty()) return null
+        val items = buildPlaybackItems(
+            book, app.repository, app.offlineStore,
+            artworkWaitMs = RESUMPTION_ARTWORK_WAIT_MS
+        )
+        if (items.isEmpty()) {
+            log.w("Player", "Fortsetzen per Medientaste: Buch ${book.id} ohne abspielbare Dateien (kein Server eingerichtet?)")
+            return null
+        }
 
         val (index, offsetMs) = mapBookPositionToMedia(fileStartsOf(book), recent.positionSec)
+        log.i("Player", "Fortsetzen per Medientaste: Buch ${book.id} bei ${recent.positionSec.toInt()} s")
         return MediaSession.MediaItemsWithStartPosition(items, index, offsetMs)
     }
+
+    /** Last resort, for a book the device holds no detail of. */
+    private suspend fun fetchBook(bookId: Int): BookDetailDto? = runCatching {
+        // A button press is the user asking, so a stale offline verdict
+        // does not get to turn it away.
+        app.repository.reconnectIfOffline()
+        app.repository.apiOrNull()?.getBook(bookId)
+    }.getOrNull()
 }
+
+/**
+ * How long the resumption path waits for a cover it has to fetch. The button
+ * press is waiting, and a service started for it has to be playing within
+ * seconds; a book that plays without its cover beats one that never starts.
+ */
+private const val RESUMPTION_ARTWORK_WAIT_MS = 2_000L

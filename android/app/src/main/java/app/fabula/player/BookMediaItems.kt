@@ -8,6 +8,7 @@ import app.fabula.data.OfflineStore
 import app.fabula.data.parseTimeSpan
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Turning a book into what the player actually holds.
@@ -80,24 +81,57 @@ internal suspend fun coverArtwork(
     }.getOrNull()
 }
 
+/** The media id of one file of a book; [bookIdOfMediaId] reads it back. */
+internal fun mediaIdOf(bookId: Int, fileId: Int): String = "book-$bookId-file-$fileId"
+
+/**
+ * The book a media item belongs to, from its id, or null for an id this app
+ * did not build.
+ *
+ * What lets the app pick up playback it did not start itself: the system can
+ * fill the player from a media button while the app's process is new, and the
+ * queue is all there is to say which book is playing.
+ */
+internal fun bookIdOfMediaId(mediaId: String?): Int? {
+    if (mediaId == null || !mediaId.startsWith("book-")) return null
+    return mediaId.removePrefix("book-").substringBefore("-file-", missingDelimiterValue = "")
+        .toIntOrNull()
+}
+
 /**
  * The media items for a book, one per audio file, all carrying the same
  * book-level metadata.
  *
  * Empty when no stream URL can be built -- there is no configured server -- in
  * which case the caller has nothing to play.
+ *
+ * [artworkWaitMs] caps the time spent fetching a cover that is not on the
+ * device. The resumption path sets it: there a button press is waiting, and
+ * the system expects the service to be playing within seconds.
  */
 internal suspend fun buildPlaybackItems(
     book: BookDetailDto,
     repository: FabulaRepository,
-    offlineStore: OfflineStore
+    offlineStore: OfflineStore,
+    artworkWaitMs: Long? = null
 ): List<MediaItem> {
+    // The stream URLs are built from the configured server address, which the
+    // repository only knows once something has asked for the API. In a process
+    // the system just started for a media button nothing has yet, and every
+    // URL came back null -- an empty queue, so the button did nothing. This
+    // reads the stored address; it does not touch the network.
+    repository.apiOrNull()
+
     // Embedded as bytes, not just as a URI. A URI leaves it to whoever displays
     // the metadata to fetch the image, and the two consumers that matter cannot:
     // a car head unit reads the cover over Bluetooth from the system session and
     // has no route to this server, and a downloaded cover sits in the app's
     // private storage where no other process may look.
-    val artwork = coverArtwork(book, repository, offlineStore)
+    val artwork = if (artworkWaitMs != null) {
+        withTimeoutOrNull(artworkWaitMs) { coverArtwork(book, repository, offlineStore) }
+    } else {
+        coverArtwork(book, repository, offlineStore)
+    }
 
     // Built once and shared: every track carries the same title, author and
     // cover, so re-encoding the artwork per track would be pure waste.
@@ -114,7 +148,7 @@ internal suspend fun buildPlaybackItems(
     return book.files.mapNotNull { f ->
         val url = repository.streamUrl(f.id) ?: return@mapNotNull null
         MediaItem.Builder()
-            .setMediaId("book-${book.id}-file-${f.id}")
+            .setMediaId(mediaIdOf(book.id, f.id))
             .setUri(url)
             .setMediaMetadata(metadata)
             .build()
